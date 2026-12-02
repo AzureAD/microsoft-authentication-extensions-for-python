@@ -70,6 +70,9 @@ class LibSecretAgent(object):
         :param string label:
             It will not be used during data lookup and filtering.
             It is only helpful when/if you visualize secrets by other viewers.
+            When empty, the schema_name is used instead, because some
+            Secret Service implementations (such as KDE's ksecretd)
+            reject an item whose label is empty.
 
         :param dict attribute_types:
             Each key is the name of your each attribute.
@@ -87,7 +90,9 @@ class LibSecretAgent(object):
         """
         self._collection = collection
         self._attributes = attributes or {}
-        self._label = label
+        # An empty label is rejected by KDE's ksecretd with
+        # "Item label is invalid (org.freedesktop.Secret.Item.Label)".
+        self._label = label or schema_name
         self._schema = Secret.Schema.new(schema_name, Secret.SchemaFlags.NONE, {
             k: (attribute_types or {}).get(k, Secret.SchemaAttributeType.STRING)
             for k in self._attributes})

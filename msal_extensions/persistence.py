@@ -12,10 +12,8 @@ import errno
 import hashlib
 import logging
 import sys
-try:
-    from pathlib import Path  # Built-in in Python 3
-except ImportError:
-    from pathlib2 import Path  # An extra lib for Python 2
+import tempfile
+from contextlib import ExitStack
 
 
 try:
@@ -133,23 +131,24 @@ class BasePersistence(ABC):
         raise NotImplementedError
 
 
-def _open(location):
-    descriptor = os.open(location, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        if os.name == "posix":
-            # Creation mode does not restrict an existing file, such as a legacy marker.
-            os.fchmod(descriptor, 0o600)
-        os.ftruncate(descriptor, 0)
-    except OSError:
-        os.close(descriptor)
-        raise
-    return descriptor
+def _atomic_save(location, content, mode):
+    # Replace the directory entry, not the inode held by previous readers.
+    directory = os.path.dirname(location) or os.curdir
+    with ExitStack() as cleanup:
+        with tempfile.NamedTemporaryFile(mode=mode, dir=directory, delete=False) as handle:
+            cleanup.callback(os.unlink, handle.name)
+            if os.name == "posix":
+                os.fchmod(handle.fileno(), 0o600)
+            handle.write(content)
+        os.replace(handle.name, location)
+        cleanup.pop_all()
 
 
 class FilePersistence(BasePersistence):
     """A generic persistence, storing data in a plain-text file.
 
-    On POSIX, saving restricts the file permissions to owner read/write.
+    Saving atomically replaces the file (including a final symlink) in a
+    trusted, writable directory. On POSIX the new file is owner-only.
     """
 
     def __init__(self, location):
@@ -161,8 +160,7 @@ class FilePersistence(BasePersistence):
     def save(self, content):
         # type: (str) -> None
         """Save the content into this persistence"""
-        with os.fdopen(_open(self._location), 'w+') as handle:
-            handle.write(content)
+        _atomic_save(self._location, content, 'w')
 
     def load(self):
         # type: () -> str
@@ -196,7 +194,16 @@ class FilePersistence(BasePersistence):
 
     def touch(self):
         """To touch this file-based persistence without writing content into it"""
-        Path(self._location).touch(mode=0o600)  # For os.path.getmtime() to work
+        if os.name == "nt":
+            from .windows import touch_file  # pylint: disable=import-outside-toplevel
+            touch_file(self._location)
+            return
+        descriptor = os.open(
+            self._location, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            os.utime(descriptor)
+        finally:
+            os.close(descriptor)
 
     def get_location(self):
         return self._location
@@ -223,8 +230,7 @@ class FilePersistenceWithDataProtection(FilePersistence):
                 err_no=getattr(exception, "winerror", None),  # Exists in Python 3 on Windows
                 message="Encryption failed: {} Consider disable encryption.".format(exception),
                 )
-        with os.fdopen(_open(self._location), 'wb+') as handle:
-            handle.write(data)
+        _atomic_save(self._location, data, 'wb')
 
     def load(self):
         # type: () -> str

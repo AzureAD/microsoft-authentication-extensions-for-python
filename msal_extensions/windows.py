@@ -1,5 +1,8 @@
 """Implements a Windows Specific TokenCache, and provides auxiliary helper types."""
 import ctypes
+import errno
+import os
+import stat
 from ctypes import wintypes
 
 _LOCAL_FREE = ctypes.windll.kernel32.LocalFree
@@ -11,6 +14,34 @@ _MEMCPY.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]  # Note:
 _CRYPT_PROTECT_DATA = ctypes.windll.crypt32.CryptProtectData
 _CRYPT_UNPROTECT_DATA = ctypes.windll.crypt32.CryptUnprotectData
 _CRYPTPROTECT_UI_FORBIDDEN = 0x01
+
+
+def touch_file(location):
+    """Update a marker by handle without traversing a final reparse point."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel.CreateFileW
+    create_file.restype = wintypes.HANDLE
+    create_file.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    handle = wintypes.HANDLE(create_file(
+        os.fsdecode(location), 0x180,  # FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES
+        7, None, 4, 0x00200000, None))  # Share all, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT
+    if handle.value == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        # FileAttributeTagInfo returns two DWORDs: attributes and reparse tag.
+        info = (wintypes.DWORD * 2)()
+        if not kernel.GetFileInformationByHandleEx(handle, 9, info, ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if info[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise OSError(errno.ELOOP, "Refusing to touch a reparse point", location)
+        now = wintypes.FILETIME()
+        kernel.GetSystemTimeAsFileTime(ctypes.byref(now))
+        if not kernel.SetFileTime(handle, None, ctypes.byref(now), ctypes.byref(now)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.CloseHandle(handle)
 
 
 class DataBlob(ctypes.Structure):  # pylint: disable=too-few-public-methods

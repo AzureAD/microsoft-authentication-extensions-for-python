@@ -34,6 +34,10 @@ The Microsoft Authentication Extensions library provides the `PersistedTokenCach
 
 The token cache includes a file lock, and auto-reload behavior under the hood.
 
+Use a trusted, writable directory for the cache. File saves atomically replace
+the cache entry, including a symlink at that path, rather than writing through
+it. On POSIX the replacement has mode `0600`. Previously opened readers retain
+the old contents. Marker files reject symlinks on `touch()`.
 
 
 Here is an example of this pattern for multiple platforms (taken from the complete [sample here](https://github.com/AzureAD/microsoft-authentication-extensions-for-python/blob/dev/sample/token_cache_sample.py)):

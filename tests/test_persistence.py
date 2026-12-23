@@ -55,10 +55,57 @@ def test_file_persistence_restricts_existing_permissions(temp_location, mode):
     os.chmod(temp_location, mode)
 
     persistence = FilePersistence(temp_location)
-    persistence.save("new")
+    with open(temp_location) as old_reader:
+        persistence.save("new")
+        assert old_reader.read() == "previous content"
 
     assert persistence.load() == "new"
     assert stat.S_IMODE(os.stat(temp_location).st_mode) == 0o600
+
+@pytest.mark.parametrize("operation", ["save", "touch"])
+@pytest.mark.parametrize("dangling", [False, True])
+def test_file_persistence_does_not_follow_links(tmp_path, operation, dangling):
+    target = tmp_path / "unrelated"
+    if not dangling:
+        target.write_text("unchanged")
+        target.chmod(0o644)
+        os.utime(target, (1, 1))
+        before = target.stat()
+    location = tmp_path / "cache"
+    try:
+        location.symlink_to(target)
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("Creating symlinks requires Windows developer mode or privilege")
+        raise
+
+    persistence = FilePersistence(location)
+    if operation == "save":
+        persistence.save("synthetic content")
+        assert not location.is_symlink()
+        assert persistence.load() == "synthetic content"
+        if os.name == "posix":
+            assert stat.S_IMODE(location.stat().st_mode) == 0o600
+    else:
+        with pytest.raises(OSError):
+            persistence.touch()
+        assert location.is_symlink()
+
+    if dangling:
+        assert not target.exists()
+    else:
+        assert target.read_text() == "unchanged"
+        assert target.stat().st_mode == before.st_mode
+        assert target.stat().st_mtime_ns == before.st_mtime_ns
+
+def test_failed_replacement_preserves_cache(tmp_path):
+    location = tmp_path / "cache"
+    location.write_text("previous content")
+    with patch("msal_extensions.persistence.os.replace", side_effect=PermissionError):
+        with pytest.raises(PermissionError):
+            FilePersistence(location).save("new content")
+    assert location.read_text() == "previous content"
+    assert list(tmp_path.iterdir()) == [location]
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX file permissions")
 def test_file_persistence_permission_failure_preserves_content(temp_location):
@@ -79,7 +126,6 @@ def test_file_persistence_permission_failure_preserves_content(temp_location):
         os.fstat(chmod.call_args[0][0])
     assert closed.value.errno == errno.EBADF
 
-@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX file permissions")
 def test_file_persistence_touch_creates_private_marker(temp_location):
     persistence = FilePersistence(temp_location)
     previous_umask = os.umask(0o022)
@@ -89,7 +135,8 @@ def test_file_persistence_touch_creates_private_marker(temp_location):
         os.umask(previous_umask)
 
     assert persistence.load() == ""
-    assert stat.S_IMODE(os.stat(temp_location).st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(temp_location).st_mode) == 0o600
     persistence.save("existing content")
     os.utime(temp_location, (1, 1))
     persistence.touch()

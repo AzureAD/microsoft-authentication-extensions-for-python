@@ -5,6 +5,7 @@ import tempfile
 import logging
 import errno
 import stat
+import subprocess
 from unittest.mock import patch
 
 import pytest
@@ -106,6 +107,67 @@ def test_failed_replacement_preserves_cache(tmp_path):
             FilePersistence(location).save("new content")
     assert location.read_text() == "previous content"
     assert list(tmp_path.iterdir()) == [location]
+
+def _windows_acl(path, script):
+    subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+         "$ErrorActionPreference = 'Stop'; $path = $env:TEST_ACL_PATH; "
+         "$user = [Security.Principal.WindowsIdentity]::GetCurrent().User; "
+         "$item = Get-Item -LiteralPath $path; $acl = $item.GetAccessControl(); " + script],
+        env=dict(os.environ, TEST_ACL_PATH=str(path)), check=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Requires Windows ACLs")
+def test_windows_save_keeps_cache_private(tmp_path):
+    _windows_acl(tmp_path, """
+        $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $users, 'Read', 'ObjectInherit', 'None', 'Allow'))
+        $item.SetAccessControl($acl)
+    """)
+    location = tmp_path / "cache"
+    location.write_text("previous content")
+    _windows_acl(location, """
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $user, 'Modify', 'Allow'))
+        $item.SetAccessControl($acl)
+    """)
+    check_private = """
+        $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        if ($acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $user -or
+            !$acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or
+            $rules[0].IdentityReference -ne $user -or $rules[0].IsInherited -or
+            $rules[0].AccessControlType -ne 'Allow') { throw 'Cache is not private' }
+    """
+    persistence = FilePersistence(location)
+    persistence.save("synthetic content")
+    _windows_acl(location, check_private)
+    assert persistence.load() == "synthetic content"
+
+    def inspect_empty_file(*args, **kwargs):
+        temporary, = [entry for entry in tmp_path.iterdir() if entry != location]
+        assert temporary.stat().st_size == 0
+        _windows_acl(temporary, check_private)
+        raise PermissionError("simulated handle conversion failure")
+
+    with patch("msvcrt.open_osfhandle", side_effect=inspect_empty_file):
+        with pytest.raises(PermissionError, match="handle conversion"):
+            persistence.save("another value")
+    assert list(tmp_path.iterdir()) == [location]
+    assert persistence.load() == "synthetic content"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Requires Windows ACLs")
+def test_windows_save_requires_persistent_acls(tmp_path):
+    location = tmp_path / "cache"
+    location.write_text("previous content")
+    with patch("msal_extensions.windows._kernel.GetVolumeInformationByHandleW", return_value=1):
+        with pytest.raises(PermissionError, match="persistent ACLs"):
+            FilePersistence(location).save("synthetic content")
+    assert location.read_text() == "previous content"
+    assert list(tmp_path.iterdir()) == [location]
+
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX file permissions")
 def test_file_persistence_permission_failure_preserves_content(temp_location):

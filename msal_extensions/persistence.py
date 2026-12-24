@@ -8,6 +8,7 @@ app developer would naturally know whether the data are protected by encryption.
 """
 import abc
 import os
+import secrets
 import errno
 import hashlib
 import logging
@@ -135,12 +136,20 @@ def _atomic_save(location, content, mode):
     # Replace the directory entry, not the inode held by previous readers.
     directory = os.path.dirname(location) or os.curdir
     with ExitStack() as cleanup:
-        with tempfile.NamedTemporaryFile(mode=mode, dir=directory, delete=False) as handle:
-            cleanup.callback(os.unlink, handle.name)
+        if os.name == "nt":
+            from .windows import create_private_file  # pylint: disable=import-outside-toplevel
+            temporary = os.path.join(directory, secrets.token_hex(16) + ".tmp")
+            descriptor = create_private_file(temporary)
+        else:
+            descriptor, temporary = tempfile.mkstemp(dir=directory)
+        cleanup.callback(os.unlink, temporary)
+        with ExitStack() as stream:
+            stream.callback(os.close, descriptor)
+            handle = stream.enter_context(os.fdopen(descriptor, mode, closefd=False))
             if os.name == "posix":
                 os.fchmod(handle.fileno(), 0o600)
             handle.write(content)
-        os.replace(handle.name, location)
+        os.replace(temporary, location)
         cleanup.pop_all()
 
 

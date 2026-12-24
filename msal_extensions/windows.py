@@ -1,8 +1,10 @@
 """Implements a Windows Specific TokenCache, and provides auxiliary helper types."""
 import ctypes
 import errno
+import msvcrt
 import os
 import stat
+from contextlib import ExitStack
 from ctypes import wintypes
 
 _LOCAL_FREE = ctypes.windll.kernel32.LocalFree
@@ -16,15 +18,74 @@ _CRYPT_UNPROTECT_DATA = ctypes.windll.crypt32.CryptUnprotectData
 _CRYPTPROTECT_UI_FORBIDDEN = 0x01
 
 
+_kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+_advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+_create_file = _kernel.CreateFileW
+_create_file.restype = wintypes.HANDLE
+_create_file.argtypes = (
+    wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+
+
+class _SecurityAttributes(ctypes.Structure):
+    _fields_ = [("length", wintypes.DWORD), ("descriptor", wintypes.LPVOID),
+                ("inherit_handle", wintypes.BOOL)]
+
+
+def _user_sid():
+    # GetCurrentThreadEffectiveToken() is the pseudo-handle -6. TokenUser
+    # contains SID_AND_ATTRIBUTES followed by at most SECURITY_MAX_SID_SIZE bytes.
+    token_user = ctypes.create_string_buffer(2 * ctypes.sizeof(wintypes.LPVOID) + 68)
+    size = wintypes.DWORD()
+    if not _advapi.GetTokenInformation(
+            wintypes.HANDLE(-6), 1, token_user, ctypes.sizeof(token_user), ctypes.byref(size)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    sid = wintypes.LPWSTR()
+    if not _advapi.ConvertSidToStringSidW(
+            wintypes.LPVOID.from_buffer(token_user), ctypes.byref(sid)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return sid.value
+    finally:
+        _kernel.LocalFree(sid)
+
+
+def create_private_file(location):
+    """Create a new cache file without ever inheriting directory access rules."""
+    sid = _user_sid()
+    # Explicit owner, protected DACL: only that user can read, write and delete.
+    sddl = f"O:{sid}D:P(A;;FRFWSD;;;{sid})"
+    descriptor = wintypes.LPVOID()
+    if not _advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        attributes = _SecurityAttributes(ctypes.sizeof(_SecurityAttributes), descriptor, False)
+        handle = wintypes.HANDLE(_create_file(
+            os.fsdecode(location), 0x40000000, 0, ctypes.byref(attributes),
+            1, 0, None))  # GENERIC_WRITE, no sharing, CREATE_NEW
+        if handle.value == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        _kernel.LocalFree(descriptor)
+
+    with ExitStack() as cleanup:
+        cleanup.callback(os.unlink, location)
+        cleanup.callback(_kernel.CloseHandle, handle)
+        flags = wintypes.DWORD()
+        if not _kernel.GetVolumeInformationByHandleW(
+                handle, None, 0, None, None, ctypes.byref(flags), None, 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not flags.value & 0x8:  # FILE_PERSISTENT_ACLS
+            raise PermissionError(errno.EACCES, "Cache requires persistent ACLs", location)
+        fd = msvcrt.open_osfhandle(handle.value, os.O_WRONLY | os.O_BINARY | os.O_NOINHERIT)
+        cleanup.pop_all()  # The descriptor now owns the handle.
+        return fd
+
+
 def touch_file(location):
     """Update a marker by handle without traversing a final reparse point."""
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    create_file = kernel.CreateFileW
-    create_file.restype = wintypes.HANDLE
-    create_file.argtypes = (
-        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
-    handle = wintypes.HANDLE(create_file(
+    handle = wintypes.HANDLE(_create_file(
         os.fsdecode(location), 0x180,  # FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES
         7, None, 4, 0x00200000, None))  # Share all, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT
     if handle.value == wintypes.HANDLE(-1).value:
@@ -32,16 +93,16 @@ def touch_file(location):
     try:
         # FileAttributeTagInfo returns two DWORDs: attributes and reparse tag.
         info = (wintypes.DWORD * 2)()
-        if not kernel.GetFileInformationByHandleEx(handle, 9, info, ctypes.sizeof(info)):
+        if not _kernel.GetFileInformationByHandleEx(handle, 9, info, ctypes.sizeof(info)):
             raise ctypes.WinError(ctypes.get_last_error())
         if info[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise OSError(errno.ELOOP, "Refusing to touch a reparse point", location)
         now = wintypes.FILETIME()
-        kernel.GetSystemTimeAsFileTime(ctypes.byref(now))
-        if not kernel.SetFileTime(handle, None, ctypes.byref(now), ctypes.byref(now)):
+        _kernel.GetSystemTimeAsFileTime(ctypes.byref(now))
+        if not _kernel.SetFileTime(handle, None, ctypes.byref(now), ctypes.byref(now)):
             raise ctypes.WinError(ctypes.get_last_error())
     finally:
-        kernel.CloseHandle(handle)
+        _kernel.CloseHandle(handle)
 
 
 class DataBlob(ctypes.Structure):  # pylint: disable=too-few-public-methods

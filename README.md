@@ -36,7 +36,9 @@ The token cache includes a file lock, and auto-reload behavior under the hood.
 
 Use a trusted, writable directory for the cache. File saves atomically replace
 the cache entry, including a symlink at that path, rather than writing through
-it. On POSIX the replacement has mode `0600`. Previously opened readers retain
+it. On POSIX the replacement has mode `0600`. On Windows, saves require a
+filesystem with persistent ACLs. Only the saving user receives access, even
+when the directory grants read access to others. Previously opened readers retain
 the old contents. Marker files reject symlinks on `touch()`.
 
 

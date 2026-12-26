@@ -89,6 +89,15 @@ persistence.save(json.dumps(data))
 assert json.loads(persistence.load()) == data
 ```
 
+### Cache and lock directories
+
+Use a trusted directory for the cache and its lock. Reserve the lock name for
+cooperating applications and ensure untrusted users cannot replace directory
+entries or parent directories. On Unix, new directories are created with mode
+`0700` (subject to umask). Existing directories keep their permissions. For a
+shared location, provision the directory and its access controls beforehand.
+Windows directories inherit the parent's ACL.
+
 ## Python version support policy
 
 Python versions which are 6 months older than their

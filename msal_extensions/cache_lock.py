@@ -2,73 +2,126 @@
 import os
 import sys
 import errno
+import stat
 import time
-import logging
 
 import portalocker  # pylint: disable=import-error
 
 
-logger = logging.getLogger(__name__)
-
-
 LockError = portalocker.exceptions.LockException
+
+
+def _regular_file(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and not getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _open_lock(path, create):
+    if os.name != 'nt':
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+        if create:
+            flags |= os.O_CREAT | os.O_EXCL
+        return os.open(path, flags)
+
+    import _winapi  # pylint: disable=import-outside-toplevel,import-error
+    import msvcrt  # pylint: disable=import-outside-toplevel,import-error
+
+    # Open the reparse point itself and deny deletion while the handle is live.
+    handle = _winapi.CreateFile(
+        os.fsdecode(path), _winapi.GENERIC_READ | _winapi.GENERIC_WRITE,
+        3, 0,  # FILE_SHARE_READ | FILE_SHARE_WRITE
+        1 if create else _winapi.OPEN_EXISTING,  # CREATE_NEW
+        0x00200000, 0)  # FILE_FLAG_OPEN_REPARSE_POINT
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)  # pylint: disable=no-member
+    except OSError:
+        _winapi.CloseHandle(handle)
+        raise
 
 
 class CrossPlatLock(object):
     """Offers a mechanism for waiting until another process is finished interacting with a shared
     resource. This is specifically written to interact with a class of the same name in the .NET
     extensions library.
+
+    The lock must be in a trusted directory. Reserve its name for cooperating
+    processes; pathname checks cannot prevent concurrent directory changes.
     """
+    _creation_timeout = 5
+    _lock_timeout = 5
+
     def __init__(self, lockfile_path):
         self._lockpath = lockfile_path
-        self._lock = portalocker.Lock(
-            lockfile_path,
-            mode='wb+',
-            # In posix systems, we HAVE to use LOCK_EX(exclusive lock) bitwise ORed
-            # with LOCK_NB(non-blocking) to avoid blocking on lock acquisition.
-            # More information here:
-            # https://docs.python.org/3/library/fcntl.html#fcntl.lockf
-            flags=portalocker.LOCK_EX | portalocker.LOCK_NB,
-            # Support for passing through arguments to the open syscall
-            # was added in Portalocker v1.4.0 (2019-02-11).
-            buffering=0,
-        )
+        self._file = None
 
-    def _try_to_create_lock_file(self):
-        timeout = 5
-        check_interval = 0.25
-        current_time = getattr(time, "monotonic", time.time)
-        timeout_end = current_time() + timeout
-        pid = os.getpid()
-        while timeout_end > current_time():
+    def _try_acquire(self, recover):
+        existing = None
+        try:
+            descriptor = _open_lock(self._lockpath, create=True)
+        except FileExistsError:
+            existing = os.lstat(self._lockpath)
+            if not _regular_file(existing):
+                raise LockError("Expected a regular lock file with one link")
+            if not recover:
+                return None
+            descriptor = _open_lock(self._lockpath, create=False)
+
+        # Never let portalocker reopen or truncate the path. Lock this descriptor
+        # and recheck its identity before changing any contents.
+        handle = os.fdopen(descriptor, 'r+b', buffering=0)
+        try:
+            info = os.fstat(descriptor)
+            if existing and not os.path.samestat(info, existing):
+                raise LockError("Lock file changed during recovery")
             try:
-                with open(self._lockpath, 'x'):  # pylint: disable=unspecified-encoding
-                    return True
-            except ValueError:  # This needs to be the first clause, for Python 2 to hit it
-                logger.warning("Python 2 does not support atomic creation of file")
-                return False
-            except FileExistsError:  # Only Python 3 will reach this clause
-                logger.debug(
-                    "Process %d found existing lock file, will retry after %f second",
-                    pid, check_interval)
-                time.sleep(check_interval)
-        return False
+                portalocker.lock(handle, portalocker.LOCK_EX | portalocker.LOCK_NB)
+            except LockError:
+                return None
+            info = os.fstat(descriptor)
+            current = os.lstat(self._lockpath)
+            if not os.path.samestat(info, current):
+                return None
+            if not _regular_file(info) or not _regular_file(current):
+                raise LockError("Expected a regular lock file with one link")
+            handle.truncate(0)
+            handle.write('{} {}'.format(os.getpid(), sys.argv[0]).encode('utf-8'))
+            self._file = handle
+            return handle
+        finally:
+            if self._file is not handle:
+                handle.close()
 
     def __enter__(self):
-        pid = os.getpid()
-        if not self._try_to_create_lock_file():
-            logger.warning("Process %d failed to create lock file", pid)
-        file_handle = self._lock.__enter__()
-        file_handle.write('{} {}'.format(pid, sys.argv[0]).encode('utf-8'))  # pylint: disable=consider-using-f-string
-        return file_handle
+        recover_at = time.monotonic() + self._creation_timeout
+        deadline = recover_at + self._lock_timeout
+        while True:
+            try:
+                handle = self._try_acquire(time.monotonic() >= recover_at)
+                if handle:
+                    return handle
+            except FileNotFoundError:
+                if not os.path.isdir(os.path.dirname(self._lockpath) or '.'):
+                    raise
+            except PermissionError as ex:
+                # A Windows owner using DeleteOnClose can produce ACCESS_DENIED
+                # instead of SHARING_VIOLATION. Surface persistent access errors.
+                if getattr(ex, 'winerror', None) not in (5, 32) or time.monotonic() >= deadline:
+                    raise
+            if time.monotonic() >= deadline:
+                raise LockError("Timed out acquiring lock")
+            time.sleep(0.25)
 
     def __exit__(self, *args):
-        self._lock.__exit__(*args)
         try:
-            # Attempt to delete the lockfile. In either of the failure cases enumerated below, it is
-            # likely that another process has raced this one and ended up clearing or locking the
-            # file for itself.
-            os.remove(self._lockpath)
+            info = os.fstat(self._file.fileno())
+            if os.name == 'nt':
+                self._file.close()  # Windows requires closing before unlink.
+            current = os.lstat(self._lockpath)
+            if _regular_file(current) and os.path.samestat(info, current):
+                os.remove(self._lockpath)
         except OSError as ex:  # pylint: disable=invalid-name
             if ex.errno not in (errno.ENOENT, errno.EACCES):
                 raise
+        finally:
+            self._file.close()
+            self._file = None

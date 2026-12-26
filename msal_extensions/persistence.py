@@ -36,19 +36,18 @@ def _mkdir_p(path):
     if not path:
         return  # NO-OP
 
-    if sys.version_info >= (3, 2):
+    if os.name == "nt":
         os.makedirs(path, exist_ok=True)
         return
 
-    # This fallback implementation is based on a Stack Overflow question:
-    # https://stackoverflow.com/questions/600268/mkdir-p-functionality-in-python
-    # Known issue: it won't work when the path is a root folder like "C:\\"
+    # makedirs applies mode only to the leaf. Create each missing parent privately.
+    parent = os.path.dirname(path)
+    if parent and parent != path and not os.path.exists(parent):
+        _mkdir_p(parent)
     try:
-        os.makedirs(path)
-    except OSError as exp:
-        if exp.errno == errno.EEXIST and os.path.isdir(path):
-            pass
-        else:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        if not os.path.isdir(path):
             raise
 
 def _auto_hash(input_string):
